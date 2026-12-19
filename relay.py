@@ -1,116 +1,107 @@
 import asyncio
 import json
-import os
 import random
+import string
 import websockets
 
 ROOMS = {}
-CONN_META = {}
 
 
-def _gen_room_code():
-    for _ in range(50):
-        code = f"{random.randint(0, 9999):04d}"
+def make_code():
+    while True:
+        code = "".join(random.choices(string.digits, k=4))
         if code not in ROOMS:
             return code
-    return str(random.randint(1000, 9999))
 
 
-async def _send_json(ws, payload):
-    try:
-        await ws.send(json.dumps(payload))
-    except Exception:
-        pass
+async def send_json(ws, data):
+    await ws.send(json.dumps(data))
 
 
-async def _broadcast(room_code, payload, exclude=None):
-    room = ROOMS.get(room_code)
-    if not room:
-        return
-    for peer in list(room["clients"]):
-        if peer is not exclude:
-            await _send_json(peer, payload)
+async def notify_others(room_code, sender, data):
+    for other in list(ROOMS.get(room_code, [])):
+        if other is sender:
+            continue
+        try:
+            await send_json(other, data)
+        except Exception:
+            pass
 
 
-async def _handle_client(ws):
-    CONN_META[ws] = {"room": None, "slot": None}
-    await _send_json(ws, {"type": "connected"})
+async def handler(ws):
+    room_code = None
+    intentional_leave = False
     try:
         async for raw in ws:
             try:
                 msg = json.loads(raw)
             except Exception:
-                await _send_json(ws, {"type": "error", "message": "Invalid JSON"})
                 continue
-
             if not isinstance(msg, dict):
                 continue
-
             mtype = msg.get("type")
-            meta = CONN_META.get(ws, {})
 
             if mtype == "create":
-                old_room = meta.get("room")
-                if old_room and old_room in ROOMS:
-                    ROOMS[old_room]["clients"].discard(ws)
-
-                code = _gen_room_code()
-                ROOMS[code] = {"clients": {ws}}
-                meta["room"] = code
-                meta["slot"] = 0
-                await _send_json(ws, {"type": "created", "room": code, "player": 0})
+                room_code = make_code()
+                ROOMS[room_code] = [ws]
+                await send_json(ws, {"type": "created", "room": room_code, "player": 0})
 
             elif mtype == "join":
                 code = str(msg.get("room", "")).strip()
-                room = ROOMS.get(code)
-                if not room:
-                    await _send_json(ws, {"type": "error", "message": f"Room {code} not found"})
-                    continue
-                if len(room["clients"]) >= 2:
-                    await _send_json(ws, {"type": "error", "message": f"Room {code} is full"})
-                    continue
+                members = ROOMS.get(code)
+                if not members:
+                    await send_json(ws, {"type": "error", "message": "Room not found"})
+                elif len(members) >= 2:
+                    await send_json(ws, {"type": "error", "message": "Room is full"})
+                else:
+                    room_code = code
+                    members.append(ws)
+                    await send_json(members[0], {"type": "ready", "room": code, "player": 0})
+                    await send_json(members[1], {"type": "ready", "room": code, "player": 1})
 
-                old_room = meta.get("room")
-                if old_room and old_room in ROOMS:
-                    ROOMS[old_room]["clients"].discard(ws)
+            elif mtype == "leave":
+                # Explicit quit — opponent gets forfeit / "chickened out"
+                intentional_leave = True
+                if room_code and room_code in ROOMS:
+                    await notify_others(room_code, ws, {"type": "peer_left", "reason": "quit"})
+                    members = ROOMS.get(room_code, [])
+                    if ws in members:
+                        members.remove(ws)
+                    if not members:
+                        del ROOMS[room_code]
+                    room_code = None
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+                break
 
-                room["clients"].add(ws)
-                meta["room"] = code
-                meta["slot"] = 1
-                await _send_json(ws, {"type": "ready", "room": code, "player": 1})
-                for peer in list(room["clients"]):
-                    if peer is not ws:
-                        await _send_json(peer, {"type": "ready", "room": code, "player": 0})
+            elif mtype in ("round_start", "pick", "cap_toggle", "shot", "settle", "rematch"):
+                # Forward full payload (settle needs player/seq/out/sd_stage)
+                if room_code:
+                    await notify_others(room_code, ws, msg)
 
-            else:
-                code = meta.get("room")
-                slot = meta.get("slot")
-                if not code or code not in ROOMS:
-                    await _send_json(ws, {"type": "error", "message": "Not in a room"})
-                    continue
-
-                outgoing = dict(msg)
-                if "player" not in outgoing and slot is not None:
-                    outgoing["player"] = slot
-                await _broadcast(code, outgoing, exclude=ws)
-
-    except websockets.exceptions.ConnectionClosed:
+    except websockets.ConnectionClosed:
         pass
     finally:
-        meta = CONN_META.pop(ws, None)
-        if meta:
-            code = meta.get("room")
-            if code and code in ROOMS:
-                ROOMS[code]["clients"].discard(ws)
-                await _broadcast(code, {"type": "peer_left"}, exclude=ws)
-                if not ROOMS[code]["clients"]:
-                    del ROOMS[code]
+        if room_code and room_code in ROOMS:
+            members = ROOMS[room_code]
+            if ws in members:
+                members.remove(ws)
+            # Unexpected drop (crash, network, battery) — not a clean quit
+            if not intentional_leave:
+                for other in list(members):
+                    try:
+                        await send_json(other, {"type": "peer_left", "reason": "drop"})
+                    except Exception:
+                        pass
+            if not members:
+                del ROOMS[room_code]
 
 
 async def main():
-    port = int(os.environ.get("PORT", "8765"))
-    print(f"Pen Fight relay running on ws://0.0.0.0:{port}", flush=True)
-    async with websockets.serve(_handle_client, "0.0.0.0", port):
+    async with websockets.serve(handler, "0.0.0.0", 8765):
+        print("Pen Fight relay running on ws://0.0.0.0:8765")
         await asyncio.Future()
 
 
